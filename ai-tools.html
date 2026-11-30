@@ -788,6 +788,7 @@ Aniq fanlarda (Matematika, Fizika, Kimyo) formulalar $...$ LaTeX formatida yozil
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
                 message: prompt,
+                feature: type,
                 system: `Siz o'quv materiallari tayyorlovchi ekspertisiz.
 1. Barcha matematik va fizik formulalarni doimo LaTeX formatida yozing (masalan: $F=ma$, $\\int x dx$).
 2. Javoblaringizda Markdown formatlash elementlaridan (sarlavhalar, jadvallar) keng foydalaning.
@@ -795,7 +796,20 @@ Aniq fanlarda (Matematika, Fizika, Kimyo) formulalar $...$ LaTeX formatida yozil
 4. MUHIM: Javobni to'g'ridan-to'g'ri so'ralgan mazmun (dars ishlanmasi, test, ma'lumot) bilan boshlang. Hech qanday salomlashuv, o'zingizni tanishtirish yoki kirish gapi ("Salom", "Men Ziyomap AI...", "Albatta, mana..." kabi) yozmang — bu hujjat sifatida saqlanadi va bosib chiqariladi, shuning uchun faqat sof kontent kerak.`,
             })
         });
-        const data = await r.json();
+        const data = await r.json().catch(() => ({}));
+
+        // Server xatosi (limit tugagan, sessiya yo'q va h.k.) — sababini ko'rsatamiz
+        if (!r.ok || data.error) {
+            const msg = data.error || 'Xatolik yuz berdi. Qayta urinib ko\u2018ring.';
+            const span = document.createElement('span');
+            span.style.color = 'red';
+            span.textContent = msg;
+            resArea.innerHTML = '';
+            resArea.appendChild(span);
+            if (data.code === 'LIMIT' && window.ZiyomapLimits && ZiyomapLimits.showUpgradeNotice) ZiyomapLimits.showUpgradeNotice(msg);
+            if (notif && window.ZiyomapNotify) ZiyomapNotify.update(notif, '\u274C Xatolik', 'error');
+            return;
+        }
 
         // Ehtiyot chorasi: AI baribir kirish jumlasi yozib yuborsa, birinchi qatorni tozalaymiz
         let reply = (data.reply || '').replace(

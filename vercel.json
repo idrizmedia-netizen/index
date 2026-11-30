@@ -27,6 +27,10 @@
     {
       "source": "/:folder(labs|oyin|metodlar)/icon-192x192.png",
       "destination": "/icon-192x192.png"
+    },
+    {
+      "source": "/sitemap.xml",
+      "destination": "/api/sitemap"
     }
   ],
   "headers": [
@@ -81,7 +85,7 @@
       ]
     },
     {
-      "source": "/api/(.*)",
+      "source": "/api/((?!sitemap).*)",
       "headers": [
         {
           "key": "Cache-Control",

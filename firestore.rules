@@ -163,19 +163,32 @@ service cloud.firestore {
 
     // ───────────── Testlar ─────────────
 
+    // Test ma'lumoti ommaviy (sarlavha, vaqt, ball sozlamalari). Savollar va TO'G'RI JAVOBLAR esa
+    // "tests-private" da — uni faqat admin va server (xizmat hisobi) o'qiydi. Brauzer savollarni /api/test dan oladi.
     match /tests/{testId} {
       allow read: if true;
       allow write: if isAdmin();
     }
 
+    match /tests-private/{testId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Urinishni YARATISH va NATIJANI yozish — faqat server (xizmat hisobi qoidalarni aylanib o'tadi) va admin.
+    // Ishtirokchi faqat o'z faol urinishida javoblarini saqlay va sahifadan chiqishlar sonini (+1) oshira oladi.
     match /test-attempts/{attemptId} {
       allow get: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
-      allow create: if notBlocked() && request.resource.data.uid == request.auth.uid;
-      allow update: if notBlocked()
-                    && resource.data.uid == request.auth.uid
-                    && request.resource.data.uid == request.auth.uid
-                    && request.resource.data.get('contestId', null) == resource.data.get('contestId', null);
+      allow create: if isAdmin();
+      allow update: if isAdmin() || (
+        notBlocked()
+        && resource.data.uid == request.auth.uid
+        && resource.data.get('status', '') == 'in-progress'
+        && changedKeys().hasOnly(['answers', 'tabSwitchCount'])
+        && stepOk('tabSwitchCount')
+        && (!('answers' in changedKeys())
+            || (request.resource.data.answers is list && request.resource.data.answers.size() <= 200))
+      );
       allow delete: if isAdmin();
     }
 
@@ -252,6 +265,11 @@ service cloud.firestore {
                             && changedKeys().hasOnly(['count'])
                             && stepOk('count');
       allow delete: if isAdmin();
+    }
+
+    // Serverdagi tarif limiti hisoblagichlari (api/_lib/plan.js): brauzer o'qiy ham, yoza ham olmaydi.
+    match /usage-server/{id} {
+      allow read, write: if false;
     }
 
     // ───────────── Login/parol ko'rsatish ma'lumotlari ─────────────

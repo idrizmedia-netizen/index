@@ -5,6 +5,6 @@ Disallow: /admin-xabarlar.html
 Disallow: /dashboard.html
 Disallow: /tasdiqlash.html
 Disallow: /api/
-Disallow: /studio/
+Disallow: /admin-maqola.html
 
 Sitemap: https://www.ziyomap.uz/sitemap.xml

@@ -1983,11 +1983,15 @@
                         </span>
                     </a>
                 </div>
-                <form action="mailto:ishingiz@example.com" method="post">
-                    <input type="text" placeholder="Ismingiz" required class="lab-input">
-                    <input type="email" placeholder="Email manzilingiz" required class="lab-input">
-                    <textarea rows="5" placeholder="Xabaringizni yozing..." required class="lab-input"></textarea>
+                <form id="contact-form">
+                    <input type="text" name="name" placeholder="Ismingiz" required minlength="2" maxlength="80" autocomplete="name" class="lab-input">
+                    <input type="email" name="email" placeholder="Email manzilingiz" required maxlength="120" autocomplete="email" class="lab-input">
+                    <textarea name="message" rows="5" placeholder="Xabaringizni yozing..." required minlength="5" maxlength="2000" class="lab-input"></textarea>
+                    <!-- Bot tuzog'i: odamlarga ko'rinmaydi -->
+                    <input type="text" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0">
                     <button type="submit" class="btn">Yuborish</button>
+                    <p id="contact-status" role="status" style="margin-top:10px;font-size:0.9rem"></p>
+                    <p style="margin-top:6px;font-size:0.85rem;opacity:0.8">Yoki to'g'ridan-to'g'ri yozing: <a href="mailto:idrizmedia@gmail.com">idrizmedia@gmail.com</a></p>
                 </form>
             </div>
         </div>
@@ -2126,6 +2130,7 @@
     <script src="js/ziyomap-usage.js"></script>
     <script src="js/auth-guard.js"></script>
     <script src="js/floating-widgets.js"></script>
+    <script src="js/contact-form.js"></script>
     <script src="js/md-lite.js"></script>
     <script type="module" src="js/blog.js"></script>
     <script src="js/nav-auth.js"></script>

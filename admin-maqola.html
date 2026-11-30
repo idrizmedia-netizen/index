@@ -77,6 +77,22 @@ textarea.f-in{min-height:340px;resize:vertical;line-height:1.6;font-family:ui-mo
         <button class="btn primary" id="btn-new"><i class="fa-solid fa-plus"></i> Yangi maqola</button>
       </div>
       <div class="panel" id="list-box">Yuklanmoqda...</div>
+      <details class="panel" id="import-box" style="margin-top:18px">
+        <summary style="cursor:pointer;font-weight:800">📥 Eski maqolalarni Sanity'dan import qilish (bir martalik)</summary>
+        <p class="hint" style="margin:10px 0">Eski blog maqolalari (sarlavha, kategoriya, qisqa ta'rif, muqova rasmi va Telegram havolasi) shu yerga ko'chiriladi. Ular Telegramga <b>qayta yuborilmaydi</b>. Takroriy bosilsa, allaqachon ko'chirilganlari o'tkazib yuboriladi.</p>
+        <div class="bar" style="margin-bottom:8px">
+          <button class="btn" id="imp-fetch" type="button"><i class="fa-solid fa-cloud-arrow-down"></i> Sanity'dan olish</button>
+          <span class="hint" id="imp-status"></span>
+        </div>
+        <details style="margin-bottom:10px"><summary class="hint" style="cursor:pointer">Avtomatik olinmasa: JSON ni qo'lda qo'yish</summary>
+          <p class="hint">Quyidagi manzilni yangi oynada oching, chiqqan matnni to'liq nusxalab shu yerga qo'ying:<br><code id="imp-url" style="word-break:break-all"></code></p>
+          <textarea class="f-in" id="imp-json" style="min-height:90px" placeholder='{"result":[ ... ]}'></textarea>
+          <button class="btn sm" id="imp-parse" type="button" style="margin-top:6px">JSON ni o'qish</button>
+        </details>
+        <div id="imp-list"></div>
+        <button class="btn green hidden" id="imp-run" type="button"><i class="fa-solid fa-file-import"></i> Tanlanganlarni import qilish</button>
+      </details>
+
     </div>
 
     <!-- Muharrir -->
