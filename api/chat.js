@@ -1,4 +1,5 @@
 import { json, originAllowed, verifyFirebaseToken, rateLimit } from './_lib/auth.js';
+import { enforceLimits } from './_lib/plan.js';
 
 // Edge Runtime — haqiqiy streaming (token-by-token) javob uchun.
 export const config = { runtime: 'edge' };
@@ -82,11 +83,26 @@ export default async function handler(req) {
     // image/mimeType - eski format (orqaga moslik uchun saqlab qolindi)
     // messages - eski "tutor/essay" formati (orqaga moslik uchun)
     // stream - true bo'lsa, javob token-by-token oqim (stream) sifatida qaytariladi
-    let { message, image, mimeType, history, files, system, stream, messages } = body || {};
+    let { message, image, mimeType, history, files, system, stream, messages, feature } = body || {};
     const API_KEY = process.env.GEMINI_API_KEY;
 
     if (!API_KEY) {
         return json({ error: "Xizmat vaqtincha sozlanmagan. Keyinroq urinib ko'ring." }, 500);
+    }
+
+    // Obuna rejasi limiti (serverda). FIREBASE_SERVICE_ACCOUNT sozlanmagan bo'lsa yoki Firestore vaqtincha
+    // ishlamasa — AI ishlashda davom etadi (xizmat to'xtab qolmasligi uchun), faqat rate limit qo'llanadi.
+    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+        const feats = [];
+        if (typeof feature === 'string') feats.push(feature);
+        const hasAttachment = (Array.isArray(files) && files.length > 0) || !!image;
+        if (hasAttachment && !feats.includes('chatphoto')) feats.push('chatphoto'); // rasm yuborish — belgisiz ham hisoblanadi
+        try {
+            const lim = await enforceLimits(user.uid, feats);
+            if (!lim.ok) return json({ error: lim.message, code: 'LIMIT' }, 429);
+        } catch (e) {
+            console.error('Limitni tekshirishda xatolik (o\u2018tkazib yuborildi):', e && e.message);
+        }
     }
 
     if (!message && Array.isArray(messages)) {
