@@ -5,7 +5,7 @@ import { initializeApp, getApps, getApp } from 'https://www.gstatic.com/firebase
 import { getAuth, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-auth.js';
 import {
     getFirestore, collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc,
-    writeBatch, query, orderBy, serverTimestamp,
+    writeBatch, query, orderBy, serverTimestamp, Timestamp,
 } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
 import { resolveTarget, sendPost, deletePost } from './telegram-post.js';
 
@@ -309,6 +309,91 @@ async function removeItem(id, status) {
     } catch (e) { notify('err', 'O\'chirib bo\'lmadi. ' + explain(e)); }
 }
 
+
+/* ───────── Sanity'dan bir martalik import ───────── */
+const SANITY_QUERY = '*[_type == "post"] | order(_createdAt desc){ _id, _createdAt, title, category, preview, description, excerpt, telegramLink, "imageUrl": mainImage.asset->url }';
+const SANITY_URL = 'https://25lh4m7u.api.sanity.io/v2021-10-21/data/query/production?query=' + encodeURIComponent(SANITY_QUERY);
+let impItems = [];
+
+function toPlain(v) { // Portable Text yoki oddiy matn → matn
+    if (typeof v === 'string') return v.trim();
+    if (Array.isArray(v)) return v.map((b) => (b && b.children ? b.children.map((c) => c.text).join('') : '')).join(' ').replace(/\s+/g, ' ').trim();
+    return '';
+}
+function mapSanity(p) {
+    const title = String(p.title || '').trim();
+    const cat = typeof p.category === 'string' ? p.category : (p.category && (p.category.title || p.category.name)) || '';
+    const excerpt = (toPlain(p.preview) || toPlain(p.description) || toPlain(p.excerpt)).slice(0, 300);
+    return {
+        sid: String(p._id || ''), title, category: String(cat).trim().slice(0, 40), excerpt,
+        link: /^https?:\/\/\S+$/i.test(p.telegramLink || '') ? p.telegramLink : '',
+        cover: /^https:\/\/\S+$/i.test(p.imageUrl || '') ? p.imageUrl : '',
+        date: p._createdAt ? new Date(p._createdAt) : new Date(),
+    };
+}
+const impId = (sid) => 'sanity_' + sid.replace(/[^A-Za-z0-9_-]/g, '_');
+
+function renderImport(list) {
+    impItems = list.map(mapSanity).filter((x) => x.sid && x.title.length >= 5);
+    const have = new Set(items.map((x) => x.id));
+    if (!impItems.length) { $('imp-list').innerHTML = '<p class="hint">Import qilinadigan maqola topilmadi.</p>'; show('imp-run', false); return; }
+    $('imp-list').innerHTML = impItems.map((x, i) => {
+        const done = have.has(impId(x.sid));
+        return `<label class="item" style="cursor:pointer"><input type="checkbox" data-i="${i}" ${done ? 'disabled' : 'checked'}>
+            ${x.cover ? `<img src="${esc(x.cover)}" alt="">` : '<img alt="">'}
+            <div class="t"><b>${esc(x.title)}</b><small>${esc(x.category || 'Kategoriyasiz')} · ${esc(x.date.toLocaleDateString('uz-UZ'))}${x.link ? ' · Telegram havolali' : ''}</small></div>
+            ${done ? '<span class="badge pub">Ko\'chirilgan</span>' : ''}</label>`;
+    }).join('');
+    show('imp-run', impItems.some((x) => !have.has(impId(x.sid))));
+    $('imp-status').textContent = impItems.length + ' ta maqola topildi.';
+}
+
+async function fetchSanity() {
+    const btn = $('imp-fetch'); busy(btn, true, 'Olinmoqda...');
+    try {
+        const res = await fetch(SANITY_URL);
+        if (!res.ok) throw new Error('Sanity javobi: ' + res.status);
+        const data = await res.json();
+        renderImport(Array.isArray(data.result) ? data.result : []);
+    } catch (e) {
+        $('imp-status').textContent = 'Avtomatik olib bo\'lmadi (' + e.message + '). Pastdagi «JSON ni qo\'lda qo\'yish» usulidan foydalaning.';
+        $('imp-status').parentElement.parentElement.querySelector('details').open = true;
+    }
+    busy(btn, false);
+}
+
+function parseImportJson() {
+    try {
+        const raw = JSON.parse($('imp-json').value.trim());
+        renderImport(Array.isArray(raw) ? raw : (raw.result || []));
+    } catch (e) { $('imp-status').textContent = 'JSON noto\'g\'ri: ' + e.message; }
+}
+
+async function runImport() {
+    const picked = [...$('imp-list').querySelectorAll('input[type=checkbox]:checked')].map((c) => impItems[+c.dataset.i]);
+    if (!picked.length) { $('imp-status').textContent = 'Hech narsa tanlanmadi.'; return; }
+    const btn = $('imp-run'); busy(btn, true, 'Import qilinmoqda...');
+    const u = auth.currentUser;
+    try {
+        for (let i = 0; i < picked.length; i += 100) {
+            const batch = writeBatch(db);
+            picked.slice(i, i + 100).forEach((x) => {
+                batch.set(doc(db, 'articles', impId(x.sid)), {
+                    title: x.title, category: x.category, excerpt: x.excerpt,
+                    body: x.link ? '' : (x.excerpt || x.title),   // Telegram havolasi bo'lsa — kartochka shu havolaga olib boradi
+                    externalLink: x.link, coverUrl: x.cover,
+                    status: 'published', publishedAt: Timestamp.fromDate(x.date), updatedAt: serverTimestamp(),
+                    authorUid: u ? u.uid : null, authorName: u ? (u.displayName || u.email || '') : '', importedFrom: 'sanity',
+                });
+            });
+            await batch.commit();
+        }
+        notify('ok', `${picked.length} ta maqola import qilindi ✓ (Telegramga yuborilmadi).`);
+        await loadAll(); renderImport(impItems.map((x) => ({ _id: x.sid, title: x.title, category: x.category, preview: x.excerpt, telegramLink: x.link, imageUrl: x.cover, _createdAt: x.date.toISOString() })));
+    } catch (e) { notify('err', 'Import qilib bo\'lmadi. ' + explain(e)); }
+    busy(btn, false);
+}
+
 /* ───────── Rasm yuklash (brauzerda kichraytirish) ───────── */
 function resizeImage(file, maxW = 1000) {
     return new Promise((resolve, reject) => {
@@ -385,6 +470,10 @@ async function init() {
     await loadTelegram();
     await loadAll();
 
+    $('imp-url').textContent = SANITY_URL;
+    $('imp-fetch').addEventListener('click', fetchSanity);
+    $('imp-parse').addEventListener('click', parseImportJson);
+    $('imp-run').addEventListener('click', runImport);
     $('btn-new').addEventListener('click', () => openEditor(null));
     $('btn-back').addEventListener('click', closeEditor);
     $('btn-draft').addEventListener('click', saveDraft);

@@ -3,10 +3,7 @@ import { getAuth, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/
 import {
     getFirestore,
     doc,
-    getDoc,
-    setDoc,
     updateDoc,
-    serverTimestamp,
     increment,
 } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
 
@@ -43,10 +40,10 @@ const params = new URLSearchParams(window.location.search);
 const contestId = params.get('contest');
 
 let currentUser = null;
-let testData = null;
+let testMeta = null;      // { title, timeLimitMinutes } — server beradi
+let questionsList = [];    // shu urinish savollari (to'g'ri javobsiz), tartib bilan
 let attemptRef = null;
 let answers = [];
-let questionOrder = [];
 let timerInterval = null;
 let submitted = false;
 
@@ -62,6 +59,35 @@ function esc(str) {
     const d = document.createElement('div');
     d.textContent = str == null ? '' : String(str);
     return d.innerHTML;
+}
+
+// Barcha test amallari serverda: /api/test (kirish tekshiruvi, savollar, baholash)
+async function callApi(action, extra) {
+    if (!window.ZiyomapApiFetch) {
+        const e = new Error('Sahifa to\u2018liq yuklanmadi. Yangilab, qayta urinib ko\u2018ring.');
+        e.title = 'Xatolik';
+        throw e;
+    }
+    const res = await window.ZiyomapApiFetch('/api/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({ action, contestId }, extra || {})),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) {
+        const e = new Error(data.error || 'Xatolik yuz berdi. Qayta urinib ko\u2018ring.');
+        e.title = data.title || 'Xatolik';
+        e.code = data.code;
+        e.status = res.status;
+        throw e;
+    }
+    return data;
+}
+
+function applyAttempt(a) {
+    testMeta = { title: a.title, timeLimitMinutes: a.timeLimitMinutes };
+    questionsList = a.questions || [];
+    answers = Array.isArray(a.answers) && a.answers.length === questionsList.length ? a.answers : new Array(questionsList.length).fill(null);
 }
 
 async function init() {
@@ -83,233 +109,53 @@ async function init() {
         return;
     }
 
-    // Ro'yxatdan o'tganligini tekshirish
-    let regData = null;
-    try {
-        const regSnap = await getDoc(doc(db, 'registrations', `${contestId}_${currentUser.uid}`));
-        if (!regSnap.exists()) {
-            showMsg('Ro\u2018yxatdan o\u2018tmagansiz', 'Testni boshlash uchun avval shu tanlovga ro\u2018yxatdan o\u2018ting.');
-            return;
-        }
-        regData = regSnap.data();
-    } catch (err) {
-        console.error(err);
-        showMsg('Xatolik', 'Ma\u2019lumotlarni tekshirishda xatolik yuz berdi.');
-        return;
-    }
-
-    // Test sanasi cheklovini tekshirish (agar admin sana belgilagan bo'lsa)
-    let contestData = null;
-    try {
-        const contestSnap = await getDoc(doc(db, 'contests', contestId));
-        if (contestSnap.exists()) contestData = contestSnap.data();
-    } catch (err) {
-        console.error('Tanlov ma\u2019lumotini yuklashda xatolik:', err);
-    }
-
-    if (contestData) {
-        // Fallback (agar shaxsiy vaqt hali biriktirilmagan bo'lsa): butun kunlar oralig'ining
-        // birinchi kuni boshlanish soati va oxirgi kuni tugash soati.
-        const fallbackTestStart = contestData.testDateStart ? `${contestData.testDateStart}T${contestData.testDailyStart || '00:00'}` : null;
-        const fallbackTestEnd = contestData.testDateEnd ? `${contestData.testDateEnd}T${contestData.testDailyEnd || '23:59'}` : null;
-
-        // To'lov tekshiruvi: agar tanlov pullik bo'lsa va admin hali "to'landi" deb tasdiqlamagan bo'lsa,
-        // ishtirokchi testga kira olmaydi.
-        if (contestData.isPaid && regData.paymentStatus !== 'paid') {
-            if (regData.paymentStatus === 'bekor_qilindi') {
-                showMsg('Ro\u2018yxat bekor qilingan', 'To\u2018lov muddati o\u2018tganligi sababli ro\u2018yxatingiz bekor qilingan. Savollar bo\u2018lsa admin bilan bog\u2018laning.');
-                return;
-            }
-            let deadlineText = '';
-            if (fallbackTestStart) {
-                const deadline = new Date(fallbackTestStart);
-                deadline.setDate(deadline.getDate() - 1);
-                deadlineText = ` To\u2018lov muddati: ${deadline.toLocaleString('uz-UZ', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}.`;
-            }
-            const statusNote = regData.paymentStatus === 'tekshirilmoqda' ? ' To\u2018lovingiz haqidagi ma\u2019lumot qabul qilingan, admin tekshirmoqda.' : '';
-            showMsg('To\u2018lov amalga oshirilmagan', `Bu tanlov pullik. Testga kirish uchun to\u2018lovni amalga oshiring va admin tasdiqlashini kuting.${statusNote}${deadlineText} Kvitansiyani ro\u2018yxatdan o\u2018tish sahifasidan ko\u2018rishingiz mumkin.`);
-            return;
-        }
-
-        // Ustuvorlik: ishtirokchiga avtomatik biriktirilgan shaxsiy vaqt > tanlovning umumiy kunlar oralig'i.
-        // Agar ikkalasi ham belgilanmagan bo'lsa — hech qanday cheklov qo'yilmaydi (bepul kirish).
-        const effectiveStart = regData.assignedTestStart || fallbackTestStart;
-        const effectiveEnd = regData.assignedTestEnd || fallbackTestEnd;
-
-        if (effectiveStart || effectiveEnd) {
-            const now = new Date();
-            const start = effectiveStart ? new Date(effectiveStart) : null;
-            const end = effectiveEnd ? new Date(effectiveEnd) : null;
-            const retakeUntil = regData.retakeUntil ? new Date(regData.retakeUntil) : null;
-            const withinRetake = retakeUntil && now <= retakeUntil;
-
-            // Agar attempt allaqachon topshirilgan bo'lsa, sana tekshiruvi keraksiz (natija ko'rsatiladi)
-            let alreadySubmitted = false;
-            try {
-                const attemptCheck = await getDoc(doc(db, 'test-attempts', `${contestId}_${currentUser.uid}`));
-                alreadySubmitted = attemptCheck.exists() && attemptCheck.data().status === 'submitted';
-            } catch (err) { /* e'tiborsiz qoldiriladi, quyida qayta tekshiriladi */ }
-
-            if (!alreadySubmitted) {
-                if (start && now < start && !withinRetake) {
-                    showMsg('Test hali boshlanmagan', `Sizning test vaqtingiz: ${start.toLocaleString('uz-UZ', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}. Shu vaqtda qayta kiring.`);
-                    return;
-                }
-                if (end && now > end && !withinRetake) {
-                    showMsg('Test vaqti tugagan', 'Sizga belgilangan test vaqti o\u2018tib ketgan. Agar test topshira olmagan bo\u2018lsangiz, admin bilan bog\u2018lanib qayta topshirish uchun ruxsat so\u2018rang.');
-                    return;
-                }
-            }
-        }
-    }
-
-    // Testning o'zini yuklash
-    let testSnap;
-    try {
-        testSnap = await getDoc(doc(db, 'tests', contestId));
-    } catch (err) {
-        console.error(err);
-        showMsg('Xatolik', 'Testni yuklashda xatolik yuz berdi.');
-        return;
-    }
-    if (!testSnap.exists() || !testSnap.data().published) {
-        showMsg('Test hali tayyor emas', 'Bu tanlov uchun test hali e\u2018lon qilinmagan. Keyinroq qayta tekshiring.');
-        return;
-    }
-    testData = testSnap.data();
-
+    // Progress (javoblar, tab almashtirish) shu hujjatga yoziladi; natijani esa faqat server yozadi
     attemptRef = doc(db, 'test-attempts', `${contestId}_${currentUser.uid}`);
-    let attemptSnap;
+
+    let st;
     try {
-        attemptSnap = await getDoc(attemptRef);
+        st = await callApi('state');
     } catch (err) {
         console.error(err);
-        showMsg('Xatolik', 'Ma\u2019lumotlarni yuklashda xatolik yuz berdi.');
+        showMsg(err.title || 'Xatolik', err.message);
         return;
     }
 
     gate.style.display = 'none';
     appEl.style.display = 'block';
 
-    if (attemptSnap.exists() && attemptSnap.data().status === 'submitted') {
-        const a = attemptSnap.data();
-        const retakeUntil = regData.retakeUntil ? new Date(regData.retakeUntil) : null;
-        const retakeActive = retakeUntil && new Date() <= retakeUntil;
-        if (!retakeActive) {
-            resultCard.style.display = 'block';
-            document.getElementById('resultScoreText').textContent = `${a.score}/${a.totalQuestions}`;
-            return;
-        }
-        // Aks holda (admin qayta topshirishga ruxsat bergan) — pastga o'tib, yangi urinish boshlash oynasini ko'rsatamiz.
-    } else if (attemptSnap.exists() && attemptSnap.data().status === 'in-progress') {
-        const ad = attemptSnap.data();
-        questionOrder = ad.questionOrder && ad.questionOrder.length ? ad.questionOrder : testData.questions.map((_, i) => i);
-        answers = ad.answers || new Array(questionOrder.length).fill(null);
-        startTest(ad.startedAt.toMillis());
+    if (st.state === 'submitted') {
+        resultCard.style.display = 'block';
+        document.getElementById('resultScoreText').textContent = `${st.result.score}/${st.result.totalQuestions}`;
+        return;
+    }
+    if (st.state === 'in-progress') {
+        applyAttempt(st.attempt);
+        startTest(st.attempt.startedAtMillis);
         return;
     }
 
     // Hali boshlanmagan — kirish oynasi
-    const mcTotal = testData.questions.filter((q) => q.type !== 'open').length;
-    const openTotal = testData.questions.filter((q) => q.type === 'open').length;
-    let totalToShow;
-    if (testData.mcQuestionsPerAttempt == null && testData.openQuestionsPerAttempt == null && testData.questionsPerAttempt) {
-        totalToShow = Math.min(testData.questionsPerAttempt, testData.questions.length);
-    } else {
-        const mcShow = testData.mcQuestionsPerAttempt ? Math.min(testData.mcQuestionsPerAttempt, mcTotal) : mcTotal;
-        const openShow = testData.openQuestionsPerAttempt ? Math.min(testData.openQuestionsPerAttempt, openTotal) : openTotal;
-        totalToShow = mcShow + openShow;
-    }
+    const intro = st.intro;
     introCard.style.display = 'block';
-    document.getElementById('introTitle').textContent = testData.title;
-    const isRetake = attemptSnap.exists() && attemptSnap.data().status === 'submitted';
+    document.getElementById('introTitle').textContent = intro.title;
     document.getElementById('introDesc').textContent =
-        `${isRetake ? '\u{1F504} Sizga qayta topshirish uchun ruxsat berilgan. ' : ''}${totalToShow} ta savol \u2014 ${testData.timeLimitMinutes} daqiqa vaqt beriladi. Test boshlangandan so\u2018ng sahifadan chiqib ketmang \u2014 tizim buni kuzatib boradi.`;
+        `${intro.isRetake ? '\u{1F504} Sizga qayta topshirish uchun ruxsat berilgan. ' : ''}${intro.totalToShow} ta savol \u2014 ${intro.timeLimitMinutes} daqiqa vaqt beriladi. Test boshlangandan so\u2018ng sahifadan chiqib ketmang \u2014 tizim buni kuzatib boradi.`;
     document.getElementById('startBtn').addEventListener('click', startNewAttempt);
-}
-
-function shuffleArray(arr) {
-    for (let i = arr.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [arr[i], arr[j]] = [arr[j], arr[i]];
-    }
-    return arr;
-}
-
-function buildQuestionOrder() {
-    const allIndices = testData.questions.map((_, i) => i);
-    const mcIndices = allIndices.filter((i) => testData.questions[i].type !== 'open');
-    const openIndices = allIndices.filter((i) => testData.questions[i].type === 'open');
-
-    // Eski testlar uchun orqaga moslik: agar yangi (mc/open) sozlamalar bo'lmasa,
-    // eski "questionsPerAttempt" bo'yicha butun bazadan (turi aralash) tanlanadi.
-    if (testData.mcQuestionsPerAttempt == null && testData.openQuestionsPerAttempt == null && testData.questionsPerAttempt) {
-        return buildBalancedSelection(allIndices, testData.questionsPerAttempt);
-    }
-
-    const mcSelected = testData.mcQuestionsPerAttempt
-        ? buildBalancedSelection(mcIndices, testData.mcQuestionsPerAttempt)
-        : shuffleArray([...mcIndices]);
-    const openSelected = testData.openQuestionsPerAttempt
-        ? shuffleArray([...openIndices]).slice(0, Math.min(testData.openQuestionsPerAttempt, openIndices.length))
-        : shuffleArray([...openIndices]);
-
-    return shuffleArray(mcSelected.concat(openSelected));
-}
-
-// Berilgan indekslar to'plamidan "n" tasini qiyinlik darajasi bo'yicha muvozanatlab tanlaydi
-function buildBalancedSelection(indices, desiredN) {
-    const total = indices.length;
-    const n = desiredN && desiredN > 0 ? Math.min(desiredN, total) : total;
-    if (n >= total) return shuffleArray([...indices]);
-
-    const groups = { oson: [], "o'rta": [], qiyin: [] };
-    indices.forEach((i) => {
-        const d = groups[testData.questions[i].difficulty] ? testData.questions[i].difficulty : "o'rta";
-        groups[d].push(i);
-    });
-    Object.values(groups).forEach(shuffleArray);
-
-    const tiers = Object.keys(groups).filter((k) => groups[k].length);
-    let selected = [];
-    let remaining = n;
-    tiers.forEach((tier, idx) => {
-        const isLast = idx === tiers.length - 1;
-        const share = isLast ? remaining : Math.round((groups[tier].length / total) * n);
-        const take = Math.min(share, groups[tier].length, remaining);
-        selected = selected.concat(groups[tier].slice(0, take));
-        remaining -= take;
-    });
-    if (remaining > 0) {
-        const usedSet = new Set(selected);
-        const leftover = indices.filter((i) => !usedSet.has(i));
-        shuffleArray(leftover);
-        selected = selected.concat(leftover.slice(0, remaining));
-    }
-    return shuffleArray(selected);
 }
 
 async function startNewAttempt() {
     const btn = document.getElementById('startBtn');
     btn.disabled = true;
     try {
-        questionOrder = buildQuestionOrder();
-        answers = new Array(questionOrder.length).fill(null);
-        await setDoc(attemptRef, {
-            uid: currentUser.uid,
-            contestId,
-            questionOrder,
-            answers,
-            status: 'in-progress',
-            tabSwitchCount: 0,
-            startedAt: serverTimestamp(),
-        });
-        const snap = await getDoc(attemptRef);
-        startTest(snap.data().startedAt.toMillis());
+        // Savollar tartibini va boshlanish vaqtini server belgilaydi
+        const r = await callApi('begin');
+        applyAttempt(r.attempt);
+        startTest(r.attempt.startedAtMillis);
     } catch (err) {
         console.error(err);
         btn.disabled = false;
-        alert('Xatolik yuz berdi. Qayta urinib ko\u2018ring.');
+        alert(err.message || 'Xatolik yuz berdi. Qayta urinib ko\u2018ring.');
     }
 }
 
@@ -317,7 +163,7 @@ function startTest(startedAtMillis) {
     introCard.style.display = 'none';
     topBar.style.display = 'flex';
     questionsCard.style.display = 'block';
-    testTitleBar.textContent = testData.title;
+    testTitleBar.textContent = testMeta.title;
 
     renderQuestions();
     startTimer(startedAtMillis);
@@ -326,11 +172,10 @@ function startTest(startedAtMillis) {
 
 function renderQuestions() {
     let html = '';
-    questionOrder.forEach((origIdx, qi) => {
-        const q = testData.questions[origIdx];
+    questionsList.forEach((q, qi) => {
         const isOpen = q.type === 'open';
         html += `<div class="card q-block">
-            <div class="q-num">${qi + 1}-savol / ${questionOrder.length}${isOpen ? ' \u2014 ochiq savol' : ''}</div>
+            <div class="q-num">${qi + 1}-savol / ${questionsList.length}${isOpen ? ' \u2014 ochiq savol' : ''}</div>
             <div class="q-text">${esc(q.text)}</div>
             ${q.imageUrl ? `<img src="${esc(q.imageUrl)}" alt="Savol rasmi" style="max-width:100%;border-radius:12px;margin:10px 0">` : ''}
             ${
@@ -380,7 +225,7 @@ function renderQuestions() {
 
     document.getElementById('submitBtn').addEventListener('click', () => {
         const answered = answers.filter((a) => a !== null && a !== '').length;
-        const total = questionOrder.length;
+        const total = questionsList.length;
         const msg =
             answered < total
                 ? `Siz ${total} tadan faqat ${answered} ta savolga javob berdingiz. Baribir yakunlaysizmi?`
@@ -398,7 +243,7 @@ function saveProgress() {
 }
 
 function startTimer(startedAtMillis) {
-    const totalSeconds = testData.timeLimitMinutes * 60;
+    const totalSeconds = testMeta.timeLimitMinutes * 60;
     function tick() {
         const elapsed = Math.floor((Date.now() - startedAtMillis) / 1000);
         const remaining = totalSeconds - elapsed;
@@ -440,96 +285,61 @@ function handleBeforeUnload(e) {
     e.returnValue = '';
 }
 
-// Ochiq savol javobini etalon javobga solishtirib, mosligini (0..1) hisoblaydi.
-// Bu so'zlar mosligiga asoslangan taxminiy usul — sun'iy intellekt emas, shuning uchun 100% aniq emas.
-function normalizeWords(s) {
-    return (s || '')
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-        .split(/\s+/)
-        .filter(Boolean);
-}
-
-function textSimilarity(a, b) {
-    const wordsA = new Set(normalizeWords(a));
-    const wordsB = new Set(normalizeWords(b));
-    if (!wordsA.size || !wordsB.size) return 0;
-    let common = 0;
-    wordsA.forEach((w) => {
-        if (wordsB.has(w)) common++;
-    });
-    const union = new Set([...wordsA, ...wordsB]).size;
-    return union ? common / union : 0;
+// Natijani server hisoblaydi (to'g'ri javoblar brauzerda yo'q): bu yerda faqat javoblar yuboriladi
+function showSubmitError(err) {
+    submitted = false;
+    const banner = document.createElement('div');
+    banner.className = 'warn-banner';
+    const icon = document.createElement('i');
+    icon.className = 'fas fa-triangle-exclamation';
+    const text = document.createElement('span');
+    text.textContent = ' Natijani yuborib bo\u2018lmadi: ' + ((err && err.message) || 'internet bilan muammo') + ' Javoblaringiz saqlangan. ';
+    const retry = document.createElement('button');
+    retry.className = 'btn';
+    retry.style.cssText = 'margin-left:10px;padding:6px 14px';
+    retry.textContent = 'Qayta yuborish';
+    retry.addEventListener('click', () => { banner.remove(); submitTest(); });
+    banner.append(icon, text, retry);
+    questionsCard.prepend(banner);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 async function submitTest() {
     if (submitted) return;
     submitted = true;
     clearInterval(timerInterval);
+    clearTimeout(saveTimeout);
     window.removeEventListener('beforeunload', handleBeforeUnload);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
 
-    // Yopiq savol uchun ball — qiyinlik darajasiga qarab (eski testlarda pointsByDifficulty
-    // bo'lmasa, flat pointsPerCorrect'ga qaytadi — orqaga moslik saqlanadi)
-    const pointsByDifficulty = testData.pointsByDifficulty || null;
-    const flatPointsPerCorrect = testData.pointsPerCorrect || 1;
-    function pointsForQuestion(q) {
-        if (pointsByDifficulty) {
-            const d = q.difficulty && pointsByDifficulty[q.difficulty] != null ? q.difficulty : "o'rta";
-            return pointsByDifficulty[d] != null ? pointsByDifficulty[d] : flatPointsPerCorrect;
+    let data = null;
+    let lastErr = null;
+    for (let i = 1; i <= 3 && !data; i++) {
+        try {
+            data = await callApi('submit', { answers });
+        } catch (err) {
+            lastErr = err;
+            console.error('Natijani yuborishda xatolik:', err);
+            if (err.status && err.status < 500 && err.status !== 429) break; // qayta urinish befoyda
+            await new Promise((r) => setTimeout(r, 1500 * i));
         }
-        return flatPointsPerCorrect;
+    }
+    if (!data) {
+        showSubmitError(lastErr);
+        return;
     }
 
-    let correctCount = 0;
-    let mcCount = 0;
-    let openCount = 0;
-    let openScoreAuto = 0;
-    let openGradedCount = 0;
-    let score = 0;
-    let maxScore = 0;
-    questionOrder.forEach((origIdx, qi) => {
-        const q = testData.questions[origIdx];
-        if (q.type === 'open') {
-            openCount++;
-            if (q.expectedAnswer) {
-                const sim = textSimilarity(answers[qi], q.expectedAnswer);
-                const maxPerQ = testData.openMaxPointsPerQuestion || 5;
-                openScoreAuto += sim * maxPerQ;
-                openGradedCount++;
-            }
-            return; // ochiq savollar (etalon javobsizlari) administrator tomonidan qo'lda baholanadi
-        }
-        mcCount++;
-        const qPoints = pointsForQuestion(q);
-        maxScore += qPoints;
-        if (answers[qi] === q.correctIndex) {
-            correctCount++;
-            score += qPoints;
-        }
-    });
-    openScoreAuto = +openScoreAuto.toFixed(2);
-    score = +score.toFixed(2);
-    maxScore = +maxScore.toFixed(2);
-
-    try {
-        await updateDoc(attemptRef, {
-            answers,
-            score,
-            correctCount,
-            totalQuestions: mcCount,
-            openQuestionsCount: openCount,
-            openScoreAuto: openGradedCount ? openScoreAuto : null,
-            openGradedCount,
-            status: 'submitted',
-            submittedAt: serverTimestamp(),
-        });
-    } catch (err) {
-        console.error('Natijani saqlashda xatolik:', err);
-    }
+    const res = data.result;
+    const score = res.score;
+    const maxScore = res.maxScore;
+    const correctCount = res.correctCount;
+    const mcCount = res.totalQuestions;
+    const openCount = res.openQuestionsCount;
+    const openGradedCount = res.openGradedCount;
+    const openScoreAuto = res.openScoreAuto;
 
     if (window.ZiyomapUsage) {
-        ZiyomapUsage.logUsage('test-topshirish', 'Test topshirildi: ' + (testData.title || ''));
+        ZiyomapUsage.logUsage('test-topshirish', 'Test topshirildi: ' + (testMeta.title || ''));
     }
 
     topBar.style.display = 'none';

@@ -18,6 +18,7 @@ import {
     serverTimestamp,
     writeBatch,
     increment,
+    deleteField,
 } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
 
 const firebaseConfig = {
@@ -1582,9 +1583,10 @@ document.getElementById('reg-contest-select').addEventListener('change', async (
         currentContestMeta = {};
         let contestData = null;
         try {
-            const [contestSnap, testSnap] = await Promise.all([
+            const [contestSnap, testSnap, testPrivSnap] = await Promise.all([
                 getDoc(doc(db, 'contests', contestId)),
                 getDoc(doc(db, 'tests', contestId)),
+                getDoc(doc(db, 'tests-private', contestId)).catch(() => null),
             ]);
             if (contestSnap.exists()) {
                 const c = contestSnap.data();
@@ -1593,7 +1595,7 @@ document.getElementById('reg-contest-select').addEventListener('change', async (
                 currentContestMeta.minScoreToAdvance = c.minScoreToAdvance ?? null;
             }
             if (testSnap.exists()) {
-                const t = testSnap.data();
+                const t = { ...testSnap.data(), ...(testPrivSnap && testPrivSnap.exists() ? { questions: testPrivSnap.data().questions } : {}) };
                 const mcQuestions = (t.questions || []).filter((q) => q.type !== 'open');
                 const mcCount = mcQuestions.length;
                 const openCount = (t.questions || []).filter((q) => q.type === 'open').length;
@@ -1854,16 +1856,17 @@ function renderRegistrantsTable(list) {
             try {
                 const reg = currentRegistrants.find((x) => x.id === id);
                 if (!reg) throw new Error('Ishtirokchi topilmadi');
-                const [testSnap, attemptSnap] = await Promise.all([
+                const [testSnap, attemptSnap, testPrivSnap] = await Promise.all([
                     getDoc(doc(db, 'tests', reg.contestId)),
                     getDoc(doc(db, 'test-attempts', id)),
+                    getDoc(doc(db, 'tests-private', reg.contestId)).catch(() => null),
                 ]);
                 if (!attemptSnap.exists() || !attemptSnap.data().questionOrder) {
                     content.innerHTML = '<span style="color:var(--muted)">Bu ishtirokchi testni hali topshirmagan.</span>';
                     return;
                 }
                 const attempt = attemptSnap.data();
-                const testDoc = testSnap.exists() ? testSnap.data() : { questions: [] };
+                const testDoc = { questions: [], ...(testSnap.exists() ? testSnap.data() : {}), ...(testPrivSnap && testPrivSnap.exists() ? { questions: testPrivSnap.data().questions } : {}) };
                 const openPairs = [];
                 (attempt.questionOrder || []).forEach((origIdx, qi) => {
                     const q = testDoc.questions?.[origIdx];
@@ -3223,6 +3226,11 @@ document.getElementById('t-create-btn')?.addEventListener('click', async () => {
         // Testlar tanlov ID'si bo'yicha saqlanadi (bir tanlov — bitta savollar bazasi),
         // lekin har bir ishtirokchiga shu bazadan tasodifiy tanlangan savollar beriladi.
         const testDocId = editId || contestId;
+        const mcN = questions.filter((q) => q.type !== 'open').length;
+        const openN = questions.length - mcN;
+        // 1) Savollar va TO'G'RI JAVOBLAR — himoyalangan hujjatga (faqat admin va server o'qiydi)
+        await setDoc(doc(db, 'tests-private', testDocId), { questions, updatedAt: serverTimestamp() });
+        // 2) Ommaviy meta — savollarsiz
         await setDoc(doc(db, 'tests', testDocId), {
             contestId,
             title,
@@ -3233,7 +3241,11 @@ document.getElementById('t-create-btn')?.addEventListener('click', async () => {
             pointsPerCorrect: pointsByDifficulty["o'rta"], // eski kod/hisobotlar uchun orqaga moslik
             openMaxPointsPerQuestion,
             maxTabSwitches,
-            questions,
+            questions: deleteField(), // eski (ochiq) nusxa qolgan bo'lsa — o'chiriladi
+            questionCount: questions.length,
+            mcCount: mcN,
+            openCount: openN,
+            secure: true,
             published: true,
             createdAt: serverTimestamp(),
         }, { merge: true });
@@ -3260,12 +3272,16 @@ async function loadTests() {
             return;
         }
         testsCache = {};
+        const legacyIds = [];
         let html = '';
         snap.forEach((d) => {
             const t = d.data();
             testsCache[d.id] = t;
-            const mcCount = (t.questions || []).filter((q) => q.type !== 'open').length;
-            const openCount = (t.questions || []).filter((q) => q.type === 'open').length;
+            const legacy = Array.isArray(t.questions); // javoblar hali ochiq (eski format)
+            if (legacy) legacyIds.push(d.id);
+            const mcCount = t.mcCount ?? (t.questions || []).filter((q) => q.type !== 'open').length;
+            const openCount = t.openCount ?? (t.questions || []).filter((q) => q.type === 'open').length;
+            const totalQ = t.questionCount ?? (t.questions || []).length;
             const perAttemptBits = [];
             if (mcCount) perAttemptBits.push(t.mcQuestionsPerAttempt ? `${t.mcQuestionsPerAttempt} ta yopiq beriladi` : 'barcha yopiq beriladi');
             if (openCount) perAttemptBits.push(t.openQuestionsPerAttempt ? `${t.openQuestionsPerAttempt} ta ochiq beriladi` : 'barcha ochiq beriladi');
@@ -3277,17 +3293,53 @@ async function loadTests() {
                     : `yopiq: ${t.pointsPerCorrect || 1} ball/savol`);
             }
             if (openCount) pointsInfo.push(`ochiq: max ${t.openMaxPointsPerQuestion || 5} ball/savol`);
-            html += `<div class="admin-row"><span><b>${escapeHtml(t.title)}</b> — ${t.questions?.length || 0} ta savol (${escapeHtml(perAttemptBits.join(', '))}), ${t.timeLimitMinutes} daqiqa${pointsInfo.length ? ', ' + escapeHtml(pointsInfo.join(', ')) : ''}</span>
+            html += `<div class="admin-row"><span><b>${escapeHtml(t.title)}</b> — ${totalQ} ta savol${legacy ? ' \u26A0\uFE0F javoblar ochiq' : ' \u{1F512}'} (${escapeHtml(perAttemptBits.join(', '))}), ${t.timeLimitMinutes} daqiqa${pointsInfo.length ? ', ' + escapeHtml(pointsInfo.join(', ')) : ''}</span>
                 <span style="display:flex;gap:8px">
                     <button class="btn btn-primary" data-edit-test="${d.id}" title="Tahrirlash"><i class="fas fa-pen"></i></button>
                     <button class="btn btn-red" data-del-test="${d.id}" title="O'chirish"><i class="fas fa-trash"></i></button>
                 </span></div>`;
         });
         listEl.innerHTML = html;
+        if (legacyIds.length) {
+            const warn = document.createElement('div');
+            warn.style.cssText = 'background:#fef3c7;color:#92400e;padding:12px 14px;border-radius:10px;margin-bottom:12px;font-size:0.85rem';
+            warn.innerHTML = `\u26A0\uFE0F <b>${legacyIds.length} ta testda savollar va to\u2018g\u2018ri javoblar hali hammaga ochiq</b> (har kim ularni o\u2018qiy oladi). <button class="btn btn-primary" id="migrate-tests-btn" style="margin-left:8px;padding:6px 12px">Javoblarni himoyalash</button> <span id="migrate-tests-status"></span>`;
+            listEl.prepend(warn);
+            document.getElementById('migrate-tests-btn').addEventListener('click', async (ev) => {
+                const btn = ev.currentTarget; const st = document.getElementById('migrate-tests-status');
+                btn.disabled = true; st.textContent = 'Ko\u2018chirilmoqda...';
+                try {
+                    for (const id of legacyIds) {
+                        const t = testsCache[id];
+                        const qs = t.questions || [];
+                        const mcN = qs.filter((q) => q.type !== 'open').length;
+                        await setDoc(doc(db, 'tests-private', id), { questions: qs, updatedAt: serverTimestamp(), migratedAt: serverTimestamp() });
+                        await updateDoc(doc(db, 'tests', id), { questions: deleteField(), questionCount: qs.length, mcCount: mcN, openCount: qs.length - mcN, secure: true });
+                    }
+                    st.textContent = `\u2705 ${legacyIds.length} ta test himoyalandi.`;
+                    loadTests();
+                } catch (err) {
+                    console.error(err);
+                    st.textContent = 'Xatolik: ' + (err.message || 'ko\u2018chirib bo\u2018lmadi');
+                    btn.disabled = false;
+                }
+            });
+        }
         listEl.querySelectorAll('[data-edit-test]').forEach((btn) => {
-            btn.addEventListener('click', () => {
+            btn.addEventListener('click', async () => {
                 const t = testsCache[btn.dataset.editTest];
                 if (!t) return;
+                let questions = t.questions;
+                if (!Array.isArray(questions)) {
+                    try {
+                        const ps = await getDoc(doc(db, 'tests-private', btn.dataset.editTest));
+                        questions = ps.exists() ? ps.data().questions || [] : [];
+                    } catch (err) {
+                        console.error(err);
+                        setStatus('Savollarni yuklab bo\u2018lmadi.', 'error');
+                        return;
+                    }
+                }
                 document.getElementById('t-edit-id').value = btn.dataset.editTest;
                 document.getElementById('t-contest-select').value = t.contestId || btn.dataset.editTest;
                 document.getElementById('t-title').value = t.title || '';
@@ -3301,7 +3353,7 @@ async function loadTests() {
                 document.getElementById('t-points-hard').value = pbd.qiyin ?? fallback;
                 document.getElementById('t-open-max-points').value = t.openMaxPointsPerQuestion || 5;
                 document.getElementById('t-max-tab-switches').value = t.maxTabSwitches || 1;
-                document.getElementById('t-questions').value = questionsToRaw(t.questions || []);
+                document.getElementById('t-questions').value = questionsToRaw(questions || []);
                 document.getElementById('t-create-btn').innerHTML = '<i class="fas fa-check"></i> O\u2018zgarishlarni saqlash';
                 document.getElementById('t-cancel-edit-btn').style.display = '';
                 document.getElementById('t-title').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -3312,6 +3364,7 @@ async function loadTests() {
             btn.addEventListener('click', async () => {
                 if (!confirm('Bu testni o\u2018chirmoqchimisiz?')) return;
                 await deleteDoc(doc(db, 'tests', btn.dataset.delTest));
+                await deleteDoc(doc(db, 'tests-private', btn.dataset.delTest)).catch(() => {});
                 loadTests();
             });
         });
